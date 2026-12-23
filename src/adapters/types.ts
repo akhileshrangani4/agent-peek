@@ -31,6 +31,14 @@ export interface Adapter {
    */
   read(entry: SessionEntry, cursor?: Cursor): Promise<AdapterReadResult>;
 
+  /**
+   * Optional fast path for the usage index, which needs invocations and nothing else.
+   * Same cursor and same number of messages as `read`, so indexed rows keep their keys,
+   * but a record that holds no invocation may come back as a bare placeholder. An
+   * adapter that parses every record cheaply has no reason to implement it.
+   */
+  readInvocations?(entry: SessionEntry, cursor?: Cursor): Promise<AdapterReadResult>;
+
   /** Optional: live tail. Reserved for v2; not used in v1. */
   watch?(entry: SessionEntry, onChange: () => void): () => void;
 }

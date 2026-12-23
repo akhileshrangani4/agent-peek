@@ -76,6 +76,19 @@ export async function readFileWindow(
   }
 }
 
+/** `Promise.all` over `items`, at most `limit` at once so a big corpus cannot exhaust file handles. */
+export async function mapLimit<T, U>(items: T[], limit: number, fn: (item: T) => Promise<U>): Promise<U[]> {
+  const out: U[] = Array.from({ length: items.length });
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]!);
+    }
+  }));
+  return out;
+}
+
 export async function walkFiles(root: string): Promise<string[]> {
   const out: string[] = [];
   let entries;

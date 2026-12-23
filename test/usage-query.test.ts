@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { UsageStore } from "../src/usage/store.js";
 import { queryUsage, coverage, GROUP_BY_DIMENSIONS } from "../src/usage/query.js";
+import { UNDATED } from "../src/usage/schema.js";
 import type { Invocation, Watermark } from "../src/usage/schema.js";
 
 let home: string | undefined;
@@ -243,6 +244,14 @@ describe("coverage", () => {
     expect(report.observedAdapters).toEqual(["claude-code"]);
     // Rows from the deleted source are still counted: the index outlives its sources.
     expect(report.totalInvocations).toBe(2);
+    store.close();
+  });
+
+  it("leaves undated rows out of every span", () => {
+    const store = seeded([inv({ timestamp: UNDATED }), inv()]);
+    const dated = "2026-08-30T12:00:00.000Z";
+    expect(coverage(store)).toMatchObject({ totalInvocations: 2, earliest: dated, latest: dated });
+    expect(queryUsage(store)[0]).toMatchObject({ count: 2, firstSeen: dated, lastSeen: dated });
     store.close();
   });
 

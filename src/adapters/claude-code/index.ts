@@ -7,11 +7,12 @@ import type { Adapter, AdapterReadResult } from "../types.js";
 import type { SessionEntry, RawMessage, Cursor } from "../../core/types.js";
 import { encodeCursor, decodeCursor } from "../../core/cursor.js";
 import { TranscriptUnreadableError } from "../../core/errors.js";
-import { readFileWindow, statusFromMtime } from "../common.js";
-import { parseJsonlSlice, parseRecord } from "./parse.js";
+import { mapLimit, readFileWindow, statusFromMtime } from "../common.js";
+import { parseInvocations, parseJsonlSlice, parseRecord } from "./parse.js";
 import { settleToolStatuses } from "../../core/snapshot.js";
 
 const ADAPTER_NAME = "claude-code";
+const SCAN_CONCURRENCY = 16;
 
 const adapter: Adapter = {
   name: ADAPTER_NAME,
@@ -20,55 +21,58 @@ const adapter: Adapter = {
 
   async scan(): Promise<SessionEntry[]> {
     const root = join(process.env.HOME ?? homedir(), ".claude", "projects");
-    const out: SessionEntry[] = [];
     let projects: string[];
     try {
       projects = await readdir(root);
     } catch {
       return [];
     }
-    for (const p of projects) {
-      const projDir = join(root, p);
-      let files: string[];
-      try {
-        files = await readdir(projDir);
-      } catch { continue; }
-      for (const f of files) {
-        if (!f.endsWith(".jsonl")) continue;
-        const entry = await entryFor(join(projDir, f), p, { sessionIdFallback: f.replace(/\.jsonl$/, "") });
-        if (entry) out.push(entry);
-      }
-      out.push(...await scanSubagents(projDir, p));
-    }
-    return out;
+    const found = await mapLimit(projects, SCAN_CONCURRENCY, (p) => findTranscripts(join(root, p), p));
+    const entries = await mapLimit(found.flat(), SCAN_CONCURRENCY, entryFor);
+    return entries.filter((entry) => entry !== undefined);
   },
 
   async read(entry: SessionEntry, cursor?: Cursor): Promise<AdapterReadResult> {
-    let from = 0;
-    let priorIndex = 0;
-    if (cursor) {
-      const c = decodeCursor(cursor, ADAPTER_NAME);
-      from = c.byteOffset;
-      priorIndex = c.msgIndex;
-    }
-    let win: { buf: Buffer; effFrom: number; size: number };
-    try {
-      win = await readFileWindow(entry.transcriptPath, from);
-    } catch (e) {
-      throw new TranscriptUnreadableError(ADAPTER_NAME, `cannot read ${entry.transcriptPath}`, e);
-    }
-    const { records, nextOffset } = parseJsonlSlice(win.buf, 0);
-    // Statuses settle within a read window; a call answered past the window stays pending.
-    const messages: RawMessage[] = settleToolStatuses(records.map(parseRecord));
-    const absNextOffset = win.effFrom + nextOffset;
-    const nextCursor = encodeCursor({
-      adapter: ADAPTER_NAME,
-      byteOffset: absNextOffset,
-      msgIndex: priorIndex + messages.length,
+    return readWith(entry, cursor, (buf) => {
+      const { records, nextOffset } = parseJsonlSlice(buf, 0);
+      return { messages: records.map(parseRecord), nextOffset };
     });
-    return { messages, nextCursor, eof: absNextOffset >= win.size };
+  },
+
+  async readInvocations(entry: SessionEntry, cursor?: Cursor): Promise<AdapterReadResult> {
+    return readWith(entry, cursor, parseInvocations);
   },
 };
+
+async function readWith(
+  entry: SessionEntry,
+  cursor: Cursor | undefined,
+  parse: (buf: Buffer) => { messages: RawMessage[]; nextOffset: number },
+): Promise<AdapterReadResult> {
+  let from = 0;
+  let priorIndex = 0;
+  if (cursor) {
+    const c = decodeCursor(cursor, ADAPTER_NAME);
+    from = c.byteOffset;
+    priorIndex = c.msgIndex;
+  }
+  let win: { buf: Buffer; effFrom: number; size: number };
+  try {
+    win = await readFileWindow(entry.transcriptPath, from);
+  } catch (e) {
+    throw new TranscriptUnreadableError(ADAPTER_NAME, `cannot read ${entry.transcriptPath}`, e);
+  }
+  const parsed = parse(win.buf);
+  // Statuses settle within a read window; a call answered past the window stays pending.
+  const messages = settleToolStatuses(parsed.messages);
+  const absNextOffset = win.effFrom + parsed.nextOffset;
+  const nextCursor = encodeCursor({
+    adapter: ADAPTER_NAME,
+    byteOffset: absNextOffset,
+    msgIndex: priorIndex + messages.length,
+  });
+  return { messages, nextCursor, eof: absNextOffset >= win.size };
+}
 
 /**
  * Subagent transcripts sit in a sidecar directory beside their parent's transcript:
@@ -82,12 +86,8 @@ const adapter: Adapter = {
  * under a project directory today and neither is a session: `vercel-plugin/`
  * (hook telemetry, 120 files on the machine this was written against) and `memory/`.
  */
-async function scanSubagents(projDir: string, projectDirName: string): Promise<SessionEntry[]> {
-  const out: SessionEntry[] = [];
-  let children: Dirent[];
-  try {
-    children = await readdir(projDir, { withFileTypes: true });
-  } catch { return out; }
+async function findSubagents(projDir: string, projectDirName: string, children: Dirent[]): Promise<Transcript[]> {
+  const out: Transcript[] = [];
   for (const child of children) {
     if (!child.isDirectory()) continue;
     const subDir = join(projDir, child.name, "subagents");
@@ -97,48 +97,68 @@ async function scanSubagents(projDir: string, projectDirName: string): Promise<S
     } catch { continue; }
     for (const f of files) {
       if (!f.endsWith(".jsonl")) continue;
-      const entry = await entryFor(join(subDir, f), projectDirName, {
+      out.push({
+        path: join(subDir, f),
+        projectDirName,
         // A subagent transcript's `sessionId` field holds its PARENT's id, so keying on
         // it would collide every subagent onto the session that spawned it.
         sessionIdFallback: f.replace(/\.jsonl$/, ""),
         preferAgentId: true,
         parentSessionId: child.name,
       });
-      if (entry) out.push(entry);
     }
   }
   return out;
 }
 
-async function entryFor(
-  fpath: string,
-  projectDirName: string,
-  opts: { sessionIdFallback: string; preferAgentId?: boolean; parentSessionId?: string },
-): Promise<SessionEntry | undefined> {
+interface Transcript {
+  path: string;
+  projectDirName: string;
+  sessionIdFallback: string;
+  preferAgentId?: boolean;
+  parentSessionId?: string;
+}
+
+/** A project's own transcripts, then its subagents'. */
+async function findTranscripts(projDir: string, projectDirName: string): Promise<Transcript[]> {
+  let children: Dirent[];
+  try {
+    children = await readdir(projDir, { withFileTypes: true });
+  } catch { return []; }
+  const own = children.filter((c) => c.name.endsWith(".jsonl")).map((c) => ({
+    path: join(projDir, c.name),
+    projectDirName,
+    sessionIdFallback: c.name.replace(/\.jsonl$/, ""),
+  }));
+  return [...own, ...await findSubagents(projDir, projectDirName, children)];
+}
+
+async function entryFor(transcript: Transcript): Promise<SessionEntry | undefined> {
+  const { path, parentSessionId } = transcript;
   let st;
-  try { st = await stat(fpath); } catch { return undefined; }
-  let sessionId = opts.sessionIdFallback;
+  try { st = await stat(path); } catch { return undefined; }
+  let sessionId = transcript.sessionIdFallback;
   let cwd: string | undefined;
   try {
-    const metadata = await readSessionMetadata(fpath);
-    if (opts.preferAgentId) {
+    const metadata = await readSessionMetadata(path);
+    if (transcript.preferAgentId) {
       if (metadata.agentId) sessionId = metadata.agentId;
     } else if (metadata.sessionId) {
       sessionId = metadata.sessionId;
     }
     if (metadata.cwd) cwd = metadata.cwd;
   } catch { /* skip */ }
-  const base = cwd ? basename(cwd) : projectNameFromDir(projectDirName);
+  const base = cwd ? basename(cwd) : projectNameFromDir(transcript.projectDirName);
   return {
     id: `${ADAPTER_NAME}:${sessionId}`,
-    name: opts.parentSessionId ? `${base}-claude-sub` : `${base}-claude`,
+    name: parentSessionId ? `${base}-claude-sub` : `${base}-claude`,
     adapter: ADAPTER_NAME,
-    transcriptPath: fpath,
+    transcriptPath: path,
     cwd,
     sourceType: "file",
     lastSeen: new Date(st.mtimeMs).toISOString(),
     status: statusFromMtime(st.mtimeMs),
-    ...(opts.parentSessionId ? { parentSessionId: opts.parentSessionId } : {}),
+    ...(parentSessionId ? { parentSessionId } : {}),
   };
 }
 

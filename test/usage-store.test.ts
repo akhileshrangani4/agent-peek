@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { UsageStore, usageDbPath } from "../src/usage/store.js";
-import { SCHEMA_VERSION } from "../src/usage/schema.js";
+import { SCHEMA_VERSION, UNDATED } from "../src/usage/schema.js";
 import type { Invocation, Watermark } from "../src/usage/schema.js";
 
 let home: string | undefined;
@@ -128,6 +128,25 @@ describe("UsageStore", () => {
     expect(store.allInvocations()).toHaveLength(0);
     expect(store.getWatermark("/t/a.jsonl")).toBeUndefined();
     store.close();
+  });
+
+  it("removes rows version 1 miscounted, and nothing it cannot prove is a duplicate", () => {
+    const store = makeStore();
+    store.recordSource([
+      invocation({ msgIndex: 1 }),
+      invocation({ msgIndex: 2, tool: "(result)", skill: null, nativeCallId: null }),
+      invocation({ msgIndex: 3, timestamp: UNDATED }),
+      invocation({ msgIndex: 4, timestamp: UNDATED, nativeCallId: "toolu_no_twin" }),
+      invocation({ msgIndex: 5, timestamp: UNDATED, nativeCallId: null }),
+    ], watermark({ deleted: true }));
+    store.handle().exec("UPDATE meta SET value = '1' WHERE key = 'schema_version'");
+    store.close();
+
+    const upgraded = new UsageStore({ home });
+    expect(upgraded.allInvocations().map((i) => i.msgIndex).sort()).toEqual([1, 4, 5]);
+    expect(upgraded.tombstones()).toHaveLength(1);
+    expect(upgraded.schemaVersion()).toBe(SCHEMA_VERSION);
+    upgraded.close();
   });
 
   it("recovers from a corrupt database by renaming it aside", () => {

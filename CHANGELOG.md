@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+`peek usage` counted things that were not invocations. Claude Code now writes
+`api-request-blob` records holding undated copies of earlier turns, and each copied call
+was indexed again as a call from 1970; tool results were indexed as calls to a tool named
+"(result)". On one machine that was 135,000 of 233,000 rows, and the header claimed a
+window of 20,795 days. Neither is indexed now, spans ignore undated rows, and opening an
+existing index removes the bad rows once. A copy is removed only when the dated call it
+repeats is present, so counts from expired transcripts survive. `peek at` no longer shows
+the copied turns either.
+
+It is also faster: with 3.2 GB of transcripts, `peek usage` with nothing new went from 0.8s
+to 0.4s, and a first scan from 7.4s to 4.5s. The scan only parses lines that can hold an
+invocation, through a new optional `readInvocations` on the adapter contract.
+
 ## 0.6.0
 
 `--mode handoff` was five regexes over the transcript tail; it now writes the document a
