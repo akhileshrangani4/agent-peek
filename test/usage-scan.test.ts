@@ -297,3 +297,68 @@ describe("scanAdapter", () => {
     store.close();
   });
 });
+
+describe("claude-code invocations", () => {
+  const result = (id: string, failed = false, content = "ok") => JSON.stringify({
+    type: "user", sessionId: "s1", cwd: "/repo", timestamp: TS,
+    message: { role: "user", content: [{ tool_use_id: id, type: "tool_result", content, is_error: failed }] },
+  });
+  const call = (id: string, name = "Bash") => record({
+    message: { role: "assistant", content: [{ type: "tool_use", id, name, input: {} }] },
+  });
+  /** What Claude Code writes beside a turn: the same call again, with no timestamp. */
+  const requestCopy = (id: string) => JSON.stringify({
+    type: "api-request-blob", hash: "h", sessionId: "s1",
+    message: { role: "assistant", content: [{ type: "tool_use", id, name: "Bash", input: {} }] },
+  });
+
+  it("does not count results or request copies as calls", async () => {
+    const path = join(tmp("peek-scan-src-"), "a.jsonl");
+    write(path, [call("a"), result("a"), requestCopy("a"), requestCopy("a")]);
+
+    const store = new UsageStore({ home: tmp("peek-scan-home-") });
+    await scanAdapter(claudeAdapter(path), store);
+
+    expect(store.allInvocations().map((i) => [i.tool, i.timestamp, i.status]))
+      .toEqual([["Bash", TS, "completed"]]);
+    store.close();
+  });
+
+  it("indexes the same rows and cursor through the fast path as through a full read", async () => {
+    const path = join(tmp("peek-scan-src-"), "a.jsonl");
+    write(path, [
+      record(),
+      result("toolu_1"),
+      record({ message: { role: "assistant", content: [{ type: "text", text: 'about "tool_use" and "tool_use_id":"x"' }] } }),
+      '{"type":"assistant","message":{"content":[{"type":"tool_use" broken',
+      userCommand("review"),
+      call("b"),
+      call("c", "Read"),
+      requestCopy("b"),
+      "",
+      result("b", true, 'said "is_error":true and "tool_use"'),
+      result("c", false, 'said "is_error":true and "tool_use_id":"b"'),
+      JSON.stringify({ type: "summary", summary: "é" }),
+      call("unanswered"),
+    ]);
+
+    const rows = async (adapter: Adapter) => {
+      const store = new UsageStore({ home: tmp("peek-scan-home-") });
+      await scanAdapter(adapter, store);
+      const out = { rows: store.allInvocations(), cursor: store.getWatermark(path)?.cursor };
+      store.close();
+      return out;
+    };
+    const fast = await rows(claudeAdapter(path));
+
+    expect(fast).toEqual(await rows(fileAdapter(path)));
+    expect(fast.rows.map((r) => [r.tool, r.status])).toEqual([
+      ["Skill", "completed"], ["review", null], ["Bash", "error"], ["Read", "completed"], ["Bash", "pending"],
+    ]);
+  });
+});
+
+/** `fileAdapter` with the real adapter's fast path, which a scan prefers. */
+function claudeAdapter(path: string): Adapter {
+  return { ...fileAdapter(path), readInvocations: (e, cursor) => claudeCode.readInvocations!(e, cursor) };
+}

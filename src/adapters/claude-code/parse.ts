@@ -31,6 +31,13 @@ export interface RawClaudeRecord {
 }
 
 export function parseRecord(rec: RawClaudeRecord): RawMessage {
+  // Only `user` and `assistant` records are turns of the conversation. Others can embed
+  // whole messages: `api-request-blob` stores a copy of each request, tool calls
+  // included, and reading those as turns counted 30,000 calls twice on one machine.
+  if (rec.type !== undefined && rec.type !== "user" && rec.type !== "assistant") {
+    return { role: "system", raw: rec, timestamp: rec.timestamp };
+  }
+
   const content = rec.message?.content;
   const hasToolResultBlock = Array.isArray(content)
     && content.some((b) => b && typeof b === "object" && (b as { type?: unknown }).type === "tool_result");
@@ -92,6 +99,89 @@ function extractToolCalls(content: unknown): ToolCall[] {
     }
   }
   return out;
+}
+
+const REQUEST_COPY = Buffer.from('{"type":"api-request-blob"');
+/** Starts both `"tool_use"`, a call, and `"tool_use_id"`, which a result carries. */
+const TOOL_USE = Buffer.from('"tool_use');
+const RESULT_ID = Buffer.from('_id":"');
+const RESULT_FAILED = Buffer.from('"is_error":true');
+const COMMAND = Buffer.from("<command-name>");
+const QUOTE = 0x22;
+
+/** Stands in for a record the usage index has no use for. Shared: never mutate it. */
+const SKIPPED: RawMessage = Object.freeze({ role: "system", raw: undefined });
+
+/**
+ * Finds one marker across a buffer in a single forward pass. The returned function gives
+ * the first hit at or after `from`, and only searches again once `from` has passed it.
+ */
+function finder(buf: Buffer, marker: Buffer): (from: number) => number {
+  let hit = -1;
+  return (from) => {
+    if (hit < from) {
+      const found = buf.indexOf(marker, from);
+      hit = found === -1 ? Infinity : found;
+    }
+    return hit;
+  };
+}
+
+/**
+ * `parseJsonlSlice` + `parseRecord` for the usage index: one message per record, but
+ * JSON.parse runs only on lines that can hold an invocation or a failed result.
+ *
+ * Most of a transcript is prose, request copies and tool output, and parsing those was
+ * most of a cold scan. A successful result only has to say which call it answers, so its
+ * id is read straight from the bytes. Quotes inside a JSON string are escaped, so an
+ * unescaped marker is always real structure.
+ */
+export function parseInvocations(buf: Buffer): { messages: RawMessage[]; nextOffset: number } {
+  const messages: RawMessage[] = [];
+  const toolUse = finder(buf, TOOL_USE);
+  const failed = finder(buf, RESULT_FAILED);
+  const command = finder(buf, COMMAND);
+  let i = 0;
+  while (i < buf.length) {
+    const nl = buf.indexOf(0x0a, i);
+    if (nl === -1) break;
+    const start = i;
+    i = nl + 1;
+    if (nl === start) continue;
+    if (startsWith(buf, REQUEST_COPY, start)) { messages.push(SKIPPED); continue; }
+
+    let parse = command(start) < nl;
+    const answered: string[] = [];
+    for (let at = toolUse(start); at < nl && !parse; at = toolUse(at + 1)) {
+      const end = at + TOOL_USE.length;
+      if (buf[end] === QUOTE) parse = true;
+      else if (startsWith(buf, RESULT_ID, end)) {
+        const id = end + RESULT_ID.length;
+        answered.push(buf.toString("latin1", id, buf.indexOf(QUOTE, id)));
+      }
+    }
+    if (answered.length > 0 && failed(start) < nl) parse = true;
+
+    if (parse) {
+      try {
+        messages.push(parseRecord(JSON.parse(buf.toString("utf8", start, nl))));
+      } catch { /* parseJsonlSlice drops a malformed line too */ }
+    } else if (answered.length > 0) {
+      messages.push({
+        role: "tool",
+        raw: undefined,
+        toolCalls: answered.map((id) => ({ name: "(result)", id, status: "completed" })),
+      });
+    } else {
+      messages.push(SKIPPED);
+    }
+  }
+  return { messages, nextOffset: i };
+}
+
+function startsWith(buf: Buffer, prefix: Buffer, at: number): boolean {
+  const end = at + prefix.length;
+  return end <= buf.length && buf.compare(prefix, 0, prefix.length, at, end) === 0;
 }
 
 /**

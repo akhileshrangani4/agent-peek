@@ -10,6 +10,7 @@
 // schema declined to store.
 
 import type { UsageStore } from "./store.js";
+import { UNDATED } from "./schema.js";
 import type { SourceKind } from "./schema.js";
 
 /**
@@ -157,7 +158,7 @@ export function queryUsage(store: UsageStore, query: UsageQuery = {}): UsageRow[
   }
   const where = whereClause(query);
   let sql = `SELECT ${selects.join(", ")}, COUNT(*) AS count,`
-    + " MIN(timestamp) AS first_seen, MAX(timestamp) AS last_seen"
+    + ` COALESCE(${FIRST_DATED}, MAX(timestamp)) AS first_seen, MAX(timestamp) AS last_seen`
     + ` FROM invocations${where.sql}`;
   if (groups.length) sql += ` GROUP BY ${groups.join(", ")}`;
   sql += " ORDER BY count DESC";
@@ -188,6 +189,9 @@ export function queryUsage(store: UsageStore, query: UsageQuery = {}): UsageRow[
   });
 }
 
+/** Earliest real date. NULL when every row is undated. */
+export const FIRST_DATED = `MIN(NULLIF(timestamp, '${UNDATED}'))`;
+
 export interface CoverageReport {
   /** Adapters the index has ever scanned. */
   observedAdapters: string[];
@@ -210,7 +214,7 @@ export function coverage(store: UsageStore): CoverageReport {
     "SELECT COUNT(*) AS total, SUM(deleted) AS tombstoned FROM watermarks",
   ).get() as { total: number; tombstoned: number | null };
   const span = db.prepare(
-    "SELECT COUNT(*) AS n, MIN(timestamp) AS earliest, MAX(timestamp) AS latest FROM invocations",
+    `SELECT COUNT(*) AS n, ${FIRST_DATED} AS earliest, MAX(timestamp) AS latest FROM invocations`,
   ).get() as { n: number; earliest: string | null; latest: string | null };
   const tombstoned = counts.tombstoned ?? 0;
   return {

@@ -16,6 +16,12 @@ export type SourceKind = "tool_call" | "slash_command";
 
 export const SOURCE_KINDS: readonly SourceKind[] = ["tool_call", "slash_command"];
 
+/**
+ * Stored when a record carries no time. It keeps the column NOT NULL and sorts first,
+ * and every span reported to a user must exclude it: read as a date it is 1970.
+ */
+export const UNDATED = new Date(0).toISOString();
+
 export interface Invocation {
   /** Absolute path of the transcript this was read from. Part of the primary key. */
   sourcePath: string;
@@ -101,7 +107,7 @@ export interface Watermark {
  * Bumped only for changes the migration list handles. A mismatch never drops rows:
  * rebuild is lossy for exactly the expired sessions the index exists to preserve.
  */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export const BASE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -143,8 +149,22 @@ CREATE TABLE IF NOT EXISTS watermarks (
 `;
 
 /**
- * Forward migrations, applied in order for versions above the stored one. Additive
- * only: `ALTER TABLE ... ADD COLUMN`, never a drop. Dropping the invocation table can
- * never be automatic, because transcripts that have expired cannot be re-derived.
+ * Forward migrations, applied in order for versions above the stored one. They may add
+ * columns, or delete rows that provably never were invocations. They never drop the
+ * table or a real row, because transcripts that have expired cannot be re-derived.
  */
-export const MIGRATIONS: { to: number; sql: string }[] = [];
+export const MIGRATIONS: { to: number; sql: string }[] = [
+  {
+    // Version 1 indexed tool results as calls, and indexed Claude Code's
+    // `api-request-blob` copies of earlier calls. A copy is undated and repeats the id of
+    // a dated call; an undated call with no dated twin might be real, so it stays.
+    to: 2,
+    sql: `
+      DELETE FROM invocations WHERE tool = '(result)' AND source_kind = 'tool_call';
+      DELETE FROM invocations
+        WHERE timestamp = '${UNDATED}' AND adapter = 'claude-code' AND source_kind = 'tool_call'
+          AND native_call_id IN (SELECT native_call_id FROM invocations
+            WHERE timestamp > '${UNDATED}' AND native_call_id IS NOT NULL);
+    `,
+  },
+];

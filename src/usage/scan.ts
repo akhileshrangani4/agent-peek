@@ -56,11 +56,12 @@ export async function scanAdapter(
     return result;
   }
 
+  const watermarks = store.watermarks(adapter.name);
   for (const entry of entries) {
     // Terminal-backed sessions have no durable transcript to watermark.
     if (entry.sourceType === "terminal") { result.sourcesSkipped++; continue; }
     try {
-      const scanned = await scanSource(adapter, entry, store, opts, now);
+      const scanned = await scanSource(adapter, entry, store, watermarks.get(entry.transcriptPath), opts, now);
       if (scanned === null) { result.sourcesSkipped++; continue; }
       result.sourcesScanned++;
       result.invocations += scanned;
@@ -72,7 +73,7 @@ export async function scanAdapter(
   // Anything watermarked for this adapter but no longer on disk becomes a tombstone:
   // proof the session was counted, as distinct from never having been observed.
   const live = new Set(entries.map((e) => e.transcriptPath));
-  for (const w of watermarksFor(store, adapter.name)) {
+  for (const w of watermarks.values()) {
     if (live.has(w.sourcePath) || w.deleted) continue;
     store.markDeleted(w.sourcePath, now);
     result.sourcesTombstoned++;
@@ -81,24 +82,17 @@ export async function scanAdapter(
   return result;
 }
 
-function watermarksFor(store: UsageStore, adapter: string): Watermark[] {
-  const rows = store.handle()
-    .prepare("SELECT source_path FROM watermarks WHERE adapter = ?")
-    .all(adapter) as { source_path: string }[];
-  return rows.map((r) => store.getWatermark(r.source_path)!).filter(Boolean);
-}
-
 /** Returns the number of invocations recorded, or null if the source was unchanged. */
 async function scanSource(
   adapter: Adapter,
   entry: SessionEntry,
   store: UsageStore,
+  prior: Watermark | undefined,
   opts: ScanOptions,
   now: Date,
 ): Promise<number | null> {
   const path = entry.transcriptPath;
   const st = await stat(path);
-  const prior = store.getWatermark(path);
 
   // A shrink means truncation or rotation: the stored byte offset is now past EOF, so
   // re-scan from 0. Safe because the primary key makes the rewrite idempotent.
@@ -118,7 +112,7 @@ async function scanSource(
   const collected: Invocation[] = [];
 
   for (let round = 0; round < MAX_READ_ROUNDS; round++) {
-    const read = await adapter.read(entry, cursor);
+    const read = await (adapter.readInvocations?.(entry, cursor) ?? adapter.read(entry, cursor));
     if (read.messages.length > 0) {
       collected.push(...extract(read.messages, {
         sourcePath: path,

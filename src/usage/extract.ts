@@ -8,7 +8,8 @@
 // only — codex is the proof this matters: its rollouts carry `exec` records and no
 // `Skill` tool at all, so its extractor will be a genuinely different function.
 
-import type { RawMessage } from "../core/types.js";
+import type { RawMessage, ToolCall } from "../core/types.js";
+import { UNDATED } from "./schema.js";
 import type { Invocation, SourceKind } from "./schema.js";
 
 export interface ExtractContext {
@@ -32,6 +33,14 @@ export function whitelistedArgument(tool: string, input: unknown): string | null
   const obj = input as Record<string, unknown>;
   if (tool === "Skill" && typeof obj.skill === "string") return obj.skill;
   return null;
+}
+
+/**
+ * Adapters surface a tool's answer as a call named "(result)" so a transcript can show
+ * it. It is not an invocation: indexing it made "(result)" the most-used tool.
+ */
+function isResult(call: ToolCall): boolean {
+  return call.name === "(result)";
 }
 
 /** A user message holds at most one command, so callIndex is always 0 for one. */
@@ -81,11 +90,12 @@ export const claudeCodeExtractor: Extractor = (messages, ctx) => {
   messages.forEach((msg, i) => {
     const msgIndex = ctx.baseMsgIndex + i;
     const rec = (msg.raw ?? {}) as ClaudeRecord;
-    const ts = msg.timestamp ?? str(rec.timestamp) ?? new Date(0).toISOString();
+    const ts = msg.timestamp ?? str(rec.timestamp) ?? UNDATED;
     const base = baseFields(rec, ctx, msgIndex, ts);
 
     const toolCalls = msg.toolCalls ?? [];
     toolCalls.forEach((call, callIndex) => {
+      if (isResult(call)) return;
       out.push({
         ...base,
         callIndex,
@@ -180,7 +190,7 @@ export const codexExtractor: Extractor = (messages, ctx) => {
       adapter: ctx.adapter,
       agent: ctx.agent,
       sessionId: ctx.sessionId,
-      timestamp: msg.timestamp ?? str(rec.timestamp) ?? new Date(0).toISOString(),
+      timestamp: msg.timestamp ?? str(rec.timestamp) ?? UNDATED,
       tool: command,
       skill: command,
       cwd: ctx.cwd,
@@ -221,6 +231,7 @@ export const defaultExtractor: Extractor = (messages, ctx) => {
   messages.forEach((msg, i) => {
     const msgIndex = ctx.baseMsgIndex + i;
     (msg.toolCalls ?? []).forEach((call, callIndex) => {
+      if (isResult(call)) return;
       out.push({
         sourcePath: ctx.sourcePath,
         msgIndex,
@@ -229,7 +240,7 @@ export const defaultExtractor: Extractor = (messages, ctx) => {
         adapter: ctx.adapter,
         agent: ctx.agent,
         sessionId: ctx.sessionId,
-        timestamp: msg.timestamp ?? new Date(0).toISOString(),
+        timestamp: msg.timestamp ?? UNDATED,
         tool: call.name,
         skill: whitelistedArgument(call.name, call.input),
         cwd: ctx.cwd,

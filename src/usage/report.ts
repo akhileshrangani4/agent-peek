@@ -9,7 +9,7 @@ import { listAgents } from "../agents/index.js";
 import { coverageFor, explainCoverage } from "./coverage.js";
 import type { InstallationCoverage } from "./coverage.js";
 import type { InvocationKind } from "../agents/index.js";
-import { coverage, queryUsage } from "./query.js";
+import { coverage, FIRST_DATED, queryUsage } from "./query.js";
 import type { GroupBy, UsageQuery, UsageRow } from "./query.js";
 import type { UsageStore } from "./store.js";
 
@@ -146,7 +146,7 @@ export async function buildUsageReport(
   }
 
   const windows = (store.handle().prepare(
-    "SELECT adapter, COUNT(*) AS n, MIN(timestamp) AS lo, MAX(timestamp) AS hi"
+    `SELECT adapter, COUNT(*) AS n, COALESCE(${FIRST_DATED}, MAX(timestamp)) AS lo, MAX(timestamp) AS hi`
     + " FROM invocations WHERE adapter IS NOT NULL GROUP BY adapter ORDER BY adapter",
   ).all() as { adapter: string; n: number; lo: string; hi: string }[]).map((row) => ({
     adapter: row.adapter,

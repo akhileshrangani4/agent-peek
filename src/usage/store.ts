@@ -68,6 +68,20 @@ function toInvocation(row: InvocationRow): Invocation {
   };
 }
 
+function toWatermark(row: Record<string, unknown>): Watermark {
+  return {
+    sourcePath: row.source_path as string,
+    adapter: row.adapter as string,
+    sessionId: (row.session_id as string | null) ?? null,
+    cursor: (row.cursor as string | null) ?? null,
+    msgIndex: row.msg_index as number,
+    size: row.size as number,
+    mtimeMs: row.mtime_ms as number,
+    scannedAt: row.scanned_at as string,
+    deleted: (row.deleted as number) === 1,
+  };
+}
+
 export class UsageStore {
   private db!: DatabaseSync;
   readonly path: string;
@@ -116,6 +130,10 @@ export class UsageStore {
     // Concurrency is WAL plus this timeout, with no scan lock: a deterministic primary
     // key makes a concurrent double-scan wasted CPU, never wrong data.
     this.db.exec("PRAGMA busy_timeout = 5000;");
+    // In WAL mode this cannot corrupt the file. A power cut may lose the last few commits,
+    // rows and watermarks together, and the next scan reads those sources again. The
+    // default flushes to disk once per source, so a first scan waited on ~850 flushes.
+    this.db.exec("PRAGMA synchronous = NORMAL;");
     this.db.exec(BASE_SCHEMA);
     this.migrate();
   }
@@ -187,18 +205,14 @@ export class UsageStore {
   getWatermark(sourcePath: string): Watermark | undefined {
     const row = this.db.prepare("SELECT * FROM watermarks WHERE source_path = ?").get(sourcePath) as
       | Record<string, unknown> | undefined;
-    if (!row) return undefined;
-    return {
-      sourcePath: row.source_path as string,
-      adapter: row.adapter as string,
-      sessionId: (row.session_id as string | null) ?? null,
-      cursor: (row.cursor as string | null) ?? null,
-      msgIndex: row.msg_index as number,
-      size: row.size as number,
-      mtimeMs: row.mtime_ms as number,
-      scannedAt: row.scanned_at as string,
-      deleted: (row.deleted as number) === 1,
-    };
+    return row && toWatermark(row);
+  }
+
+  /** Every watermark for one adapter, by source path. */
+  watermarks(adapter: string): Map<string, Watermark> {
+    const rows = this.db.prepare("SELECT * FROM watermarks WHERE adapter = ?").all(adapter) as
+      Record<string, unknown>[];
+    return new Map(rows.map(toWatermark).map((w) => [w.sourcePath, w]));
   }
 
   /**
@@ -212,9 +226,9 @@ export class UsageStore {
 
   /** Tombstoned sources: scanned once, transcript since deleted. */
   tombstones(): Watermark[] {
-    const rows = this.db.prepare("SELECT source_path FROM watermarks WHERE deleted = 1").all() as
-      { source_path: string }[];
-    return rows.map((r) => this.getWatermark(r.source_path)!).filter(Boolean);
+    const rows = this.db.prepare("SELECT * FROM watermarks WHERE deleted = 1").all() as
+      Record<string, unknown>[];
+    return rows.map(toWatermark);
   }
 
   /** Adapters that have ever been scanned. Ticket 06 needs this for coverage. */

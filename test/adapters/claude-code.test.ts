@@ -40,6 +40,17 @@ describe("claude-code adapter", () => {
     expect(r.eof).toBe(true);
   });
 
+  it("does not read an api-request-blob's copy of a turn as a turn", async () => {
+    const path = join(await mkdtemp(join(tmpdir(), "ac-blob-")), "t.jsonl");
+    const message = { role: "assistant", content: [{ type: "text", text: "hi" }, { type: "tool_use", id: "t", name: "Bash", input: {} }] };
+    await writeFile(path, [
+      { type: "assistant", sessionId: "x", timestamp: "2026-01-01T00:00:00Z", message },
+      { type: "api-request-blob", hash: "h", sessionId: "x", message },
+    ].map((r) => `${JSON.stringify(r)}\n`).join(""), "utf8");
+    const { messages } = await claudeCode.read(entry(path));
+    expect(messages.map((m) => [m.role, m.text, m.toolCalls?.length])).toEqual([["assistant", "hi", 1], ["system", undefined, undefined]]);
+  });
+
   it("returns empty for empty fixture", async () => {
     const r = await claudeCode.read(entry(fixture("empty")));
     expect(r.messages.length).toBe(0);
