@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.1
 
 `peek usage` counted things that were not invocations. Claude Code now writes
 `api-request-blob` records holding undated copies of earlier turns, and each copied call
@@ -14,6 +14,9 @@ the copied turns either.
 It is also faster: with 3.2 GB of transcripts, `peek usage` with nothing new went from 0.8s
 to 0.4s, and a first scan from 7.4s to 4.5s. The scan only parses lines that can hold an
 invocation, through a new optional `readInvocations` on the adapter contract.
+
+The bundled skill now covers the handoff workflow, the full MCP surface, identity and exit
+codes.
 
 ## 0.6.0
 
