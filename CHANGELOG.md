@@ -11,9 +11,9 @@ existing index removes the bad rows once. A copy is removed only when the dated 
 repeats is present, so counts from expired transcripts survive. `peek at` no longer shows
 the copied turns either.
 
-It is also faster: with 3.2 GB of transcripts, `peek usage` with nothing new went from 0.8s
-to 0.4s, and a first scan from 7.4s to 4.5s. The scan only parses lines that can hold an
-invocation, through a new optional `readInvocations` on the adapter contract.
+It is also somewhat faster: with 3.2 GB of transcripts, a first scan went from 6.4s to 5.2s,
+and `peek usage` with nothing new from 0.9s to 0.8s. The scan only parses lines that can hold
+an invocation, through a new optional `readInvocations` on the adapter contract.
 
 The bundled skill now covers the handoff workflow, the full MCP surface, identity and exit
 codes.
